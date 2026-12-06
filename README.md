@@ -270,6 +270,7 @@ make integration-test     # run ./shell on scripted input
 make check                # format-check, cppcheck, unit and integration tests
 make sanitize             # tests under ASan and UBSan
 make valgrind             # tests and the shell under valgrind
+make docker-check         # check and sanitize inside the Dockerfile's image (Linux, CI tools)
 ```
 
 Formatting uses `clang-format` 18.1.8 (`pipx install clang-format==18.1.8`), the version CI pins.
