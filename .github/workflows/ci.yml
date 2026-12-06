@@ -42,6 +42,19 @@ jobs:
       - name: Integration tests
         run: make integration-test
 
+  macos:
+    name: Build and test (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: make build
+      - name: Unit tests
+        run: make test
+      - name: Integration tests
+        run: make integration-test
+
   sanitize:
     name: ASan and UBSan
     runs-on: ubuntu-latest
