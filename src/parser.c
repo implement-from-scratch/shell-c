@@ -27,7 +27,7 @@ static int tokenize(const char *line, char **tokens, int max_tokens) {
 
   while (count < max_tokens - 1) {
     // Skip leading whitespace
-    while (isspace(*token))
+    while (isspace((unsigned char)*token))
       token++;
 
     if (*token == '\0')
@@ -46,7 +46,7 @@ static int tokenize(const char *line, char **tokens, int max_tokens) {
       } else if (in_quotes && *token == quote_char) {
         in_quotes = false;
         token++;
-      } else if (!in_quotes && isspace(*token)) {
+      } else if (!in_quotes && isspace((unsigned char)*token)) {
         break;
       } else {
         token++;
@@ -59,13 +59,30 @@ static int tokenize(const char *line, char **tokens, int max_tokens) {
         *token = '\0';
         token++;
       }
-      tokens[count++] = strdup(start);
+      tokens[count] = strdup(start);
+      if (!tokens[count]) {
+        while (count > 0)
+          free(tokens[--count]);
+        free(line_copy);
+        tokens[0] = NULL;
+        return -1;
+      }
+      count++;
     }
   }
 
   tokens[count] = NULL;
   free(line_copy);
   return count;
+}
+
+/**
+ * @brief Check whether a token is one of the shell's operators
+ */
+static bool is_operator(const char *token) {
+  return strcmp(token, "|") == 0 || strcmp(token, "<") == 0 ||
+         strcmp(token, ">") == 0 || strcmp(token, ">>") == 0 ||
+         strcmp(token, "&") == 0;
 }
 
 /**
@@ -117,10 +134,13 @@ static int parse_tokens(char **tokens, pipeline_t *pipeline) {
     cmd->append_output = false;
     cmd->background = false;
 
-    // Collect arguments for this command
+    // Collect arguments for this command. The array is attached to cmd right
+    // away (calloc leaves it NULL-terminated), so free_pipeline releases it
+    // and every string in it if parsing fails part way through.
     char **argv = calloc(MAX_TOKENS, sizeof(char *));
     if (!argv)
       goto error;
+    cmd->argv = argv;
     int argc = 0;
 
     // Parse tokens until pipe, end, or redirection
@@ -130,20 +150,29 @@ static int parse_tokens(char **tokens, pipeline_t *pipeline) {
         break;
       } else if (strcmp(tokens[token_idx], "<") == 0) {
         token_idx++;
-        if (!tokens[token_idx])
+        if (!tokens[token_idx] || is_operator(tokens[token_idx]))
           goto error;
+        free(cmd->input_file);
         cmd->input_file = strdup(tokens[token_idx++]);
+        if (!cmd->input_file)
+          goto error;
       } else if (strcmp(tokens[token_idx], ">") == 0) {
         token_idx++;
-        if (!tokens[token_idx])
+        if (!tokens[token_idx] || is_operator(tokens[token_idx]))
           goto error;
+        free(cmd->output_file);
         cmd->output_file = strdup(tokens[token_idx++]);
+        if (!cmd->output_file)
+          goto error;
         cmd->append_output = false;
       } else if (strcmp(tokens[token_idx], ">>") == 0) {
         token_idx++;
-        if (!tokens[token_idx])
+        if (!tokens[token_idx] || is_operator(tokens[token_idx]))
           goto error;
+        free(cmd->output_file);
         cmd->output_file = strdup(tokens[token_idx++]);
+        if (!cmd->output_file)
+          goto error;
         cmd->append_output = true;
       } else if (strcmp(tokens[token_idx], "&") == 0) {
         // Background execution (only valid for last command)
@@ -155,14 +184,22 @@ static int parse_tokens(char **tokens, pipeline_t *pipeline) {
       } else {
         if (argc >= MAX_TOKENS - 1)
           goto error;
-        argv[argc++] = strdup(tokens[token_idx++]);
+        argv[argc] = strdup(tokens[token_idx++]);
+        if (!argv[argc])
+          goto error;
+        argc++;
       }
     }
 
-    argv[argc] = NULL;
-    cmd->argv = argv;
+    // "ls | | wc" or "> out" alone: a command needs a program to run.
+    if (argc == 0)
+      goto error;
     cmd_idx++;
   }
+
+  // "ls |": a pipe with nothing after it.
+  if (cmd_idx != (int)num_commands)
+    goto error;
 
   return 0;
 
@@ -181,7 +218,7 @@ int parse_command(const char *line, pipeline_t *pipeline) {
 
   // Skip empty lines and comments
   const char *p = line;
-  while (isspace(*p))
+  while (isspace((unsigned char)*p))
     p++;
   if (*p == '\0' || *p == '#')
     return 0;

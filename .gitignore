@@ -1,6 +1,6 @@
-shell
+/shell
+build/
 *.o
-tests/test_*
-!tests/*.c
-!tests/Makefile
-.clang-format
+*.gcov
+*.gcda
+*.gcno

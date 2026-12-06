@@ -16,10 +16,10 @@ This directory contains a complete guide to building a Unix style shell from scr
 
 ### Part 2. Advanced Topics
 
-1. [File Descriptor Management](08_file_descriptor_management.md) - Deep dive into file descriptor duplication
-2. [Process Groups](09_process_groups.md) - Process groups and job control
-3. [Error Handling](10_error_handling.md) - Comprehensive error handling strategies
-4. [Memory Management](11_memory_management.md) - Allocation, deallocation, and avoiding leaks
+8. [File Descriptor Management](08_file_descriptor_management.md) - Deep dive into file descriptor duplication
+9. [Process Groups](09_process_groups.md) - Process groups and job control
+10. [Error Handling](10_error_handling.md) - Comprehensive error handling strategies
+11. [Memory Management](11_memory_management.md) - Allocation, deallocation, and avoiding leaks
 
 ### Additional Technical Documentation
 

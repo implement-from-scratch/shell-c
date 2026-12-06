@@ -18,28 +18,34 @@ Each allocation must be paired with a corresponding deallocation. Missing a deal
 
 The parser allocates memory in a structured way. First, it counts how many commands are in the pipeline:
 
-```86:94:src/parser.c
-    // Count commands (separated by |)
-    size_t num_commands = 1;
-    for (int i = 0; tokens[i]; i++) {
-        if (strcmp(tokens[i], "|") == 0) {
-            num_commands++;
-        }
+```110:121:src/parser.c
+  // Count commands (separated by |)
+  size_t num_commands = 1;
+  for (int i = 0; tokens[i]; i++) {
+    if (strcmp(tokens[i], "|") == 0) {
+      num_commands++;
     }
+  }
 
-    if (num_commands > MAX_PIPES) return -1;
+  if (num_commands > MAX_PIPES)
+    return -1;
 
-    pipeline->commands = calloc(num_commands, sizeof(command_t));
+  pipeline->commands = calloc(num_commands, sizeof(command_t));
 ```
 
 Then it allocates the command array using `calloc()`, which zeros the memory. This ensures all fields start with safe default values (NULL pointers, false booleans).
 
 For each command, it allocates an argument vector:
 
-```112:114:src/parser.c
-        // Collect arguments for this command
-        char **argv = calloc(MAX_TOKENS, sizeof(char*));
-        if (!argv) goto error;
+```137:144:src/parser.c
+    // Collect arguments for this command. The array is attached to cmd right
+    // away (calloc leaves it NULL-terminated), so free_pipeline releases it
+    // and every string in it if parsing fails part way through.
+    char **argv = calloc(MAX_TOKENS, sizeof(char *));
+    if (!argv)
+      goto error;
+    cmd->argv = argv;
+    int argc = 0;
 ```
 
 The argument vector is sized to hold the maximum number of tokens, which is more than needed but simplifies the code. A more space efficient implementation would count arguments first and allocate exactly the right size.
@@ -48,14 +54,25 @@ The argument vector is sized to hold the maximum number of tokens, which is more
 
 The parser duplicates all token strings using `strdup()`. This creates independent copies that can be freed later:
 
-```57:57:src/parser.c
-            tokens[count++] = strdup(start);
+```62:70:src/parser.c
+      tokens[count] = strdup(start);
+      if (!tokens[count]) {
+        while (count > 0)
+          free(tokens[--count]);
+        free(line_copy);
+        tokens[0] = NULL;
+        return -1;
+      }
+      count++;
 ```
 
 And for arguments:
 
-```144:144:src/parser.c
-                argv[argc++] = strdup(tokens[token_idx++]);
+```187:190:src/parser.c
+        argv[argc] = strdup(tokens[token_idx++]);
+        if (!argv[argc])
+          goto error;
+        argc++;
 ```
 
 `strdup()` allocates memory for the string and copies it. The caller owns this memory and must free it. The parser duplicates strings because the original token array will be freed, and we need the strings to persist in the command structures.
@@ -64,27 +81,30 @@ And for arguments:
 
 The shell provides a dedicated function for freeing pipeline structures:
 
-```189:209:src/parser.c
+```244:267:src/parser.c
 void free_pipeline(pipeline_t *pipeline) {
-    if (!pipeline) return;
+  if (!pipeline)
+    return;
 
-    for (size_t i = 0; i < pipeline->num_commands; i++) {
-        command_t *cmd = &pipeline->commands[i];
+  for (size_t i = 0; i < pipeline->num_commands; i++) {
+    command_t *cmd = &pipeline->commands[i];
 
-        if (cmd->argv) {
-            for (int j = 0; cmd->argv[j]; j++) {
-                free(cmd->argv[j]);
-            }
-            free(cmd->argv);
-        }
-
-        if (cmd->input_file) free(cmd->input_file);
-        if (cmd->output_file) free(cmd->output_file);
+    if (cmd->argv) {
+      for (int j = 0; cmd->argv[j]; j++) {
+        free(cmd->argv[j]);
+      }
+      free(cmd->argv);
     }
 
-    free(pipeline->commands);
-    pipeline->commands = NULL;
-    pipeline->num_commands = 0;
+    if (cmd->input_file)
+      free(cmd->input_file);
+    if (cmd->output_file)
+      free(cmd->output_file);
+  }
+
+  free(pipeline->commands);
+  pipeline->commands = NULL;
+  pipeline->num_commands = 0;
 }
 ```
 
@@ -96,10 +116,10 @@ The function sets pointers to NULL after freeing. This isn't strictly necessary 
 
 When parsing fails, the parser must clean up any memory it allocated before the error. The goto based error handling ensures this happens:
 
-```155:158:src/parser.c
+```206:209:src/parser.c
 error:
-    free_pipeline(pipeline);
-    return -1;
+  free_pipeline(pipeline);
+  return -1;
 }
 ```
 
@@ -109,24 +129,29 @@ The `free_pipeline()` function handles partial structures correctly. It checks e
 
 The execution code also allocates memory for process tracking:
 
-```182:189:src/shell.c
-    size_t num_cmds = pipeline->num_commands;
-    pid_t *pids = calloc(num_cmds, sizeof(pid_t));
-    int (*pipe_fds)[2] = calloc(num_cmds - 1, sizeof(int[2]));
+```208:221:src/shell.c
+  size_t num_cmds = pipeline->num_commands;
+  size_t num_pipes = num_cmds - 1;
+  pid_t *pids = calloc(num_cmds, sizeof(pid_t));
+  int(*pipe_fds)[2] = calloc(num_pipes > 0 ? num_pipes : 1, sizeof(int[2]));
 
-    if (!pids || (!pipe_fds && num_cmds > 1)) {
-        free(pids);
-        free(pipe_fds);
-        return 1;
-    }
+  if (!pids || !pipe_fds) {
+    free(pids);
+    free(pipe_fds);
+    return 1;
+  }
+  for (size_t i = 0; i < num_pipes; i++) {
+    pipe_fds[i][0] = -1;
+    pipe_fds[i][1] = -1;
+  }
 ```
 
 These allocations are simpler: just arrays of fixed size elements. They're freed at the end of the function:
 
-```262:264:src/shell.c
-    free(pids);
-    free(pipe_fds);
-    return exit_status;
+```306:308:src/shell.c
+  free(pids);
+  free(pipe_fds);
+  return exit_status;
 ```
 
 The cleanup happens in all code paths, including error paths. This ensures no leaks even when execution fails.
@@ -135,10 +160,10 @@ The cleanup happens in all code paths, including error paths. This ensures no le
 
 Understanding memory ownership is crucial. The parser allocates memory and transfers ownership to the caller. The caller (the REPL loop) is responsible for freeing it:
 
-```322:324:src/shell.c
-        // Execute pipeline
-        exit_status = execute_pipeline(&pipeline);
-        free_pipeline(&pipeline);
+```403:405:src/shell.c
+    // Execute pipeline
+    exit_status = execute_pipeline(&pipeline);
+    free_pipeline(&pipeline);
 ```
 
 The pipeline structure is allocated on the stack, but it contains pointers to heap allocated data. When `free_pipeline()` is called, it frees all the heap data, but the stack structure itself is automatically freed when it goes out of scope.
@@ -170,8 +195,8 @@ The pipeline structure is only used between allocation and deallocation. After `
 
 The shell uses stack allocation for small, fixed size structures:
 
-```312:312:src/shell.c
-        pipeline_t pipeline;
+```392:392:src/shell.c
+    pipeline_t pipeline;
 ```
 
 The `pipeline_t` structure itself is small (just two pointers), so stack allocation is appropriate. The heap allocated data it points to is freed explicitly.

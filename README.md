@@ -229,10 +229,10 @@ The parser builds a `pipeline_t` structure containing an array of `command_t` st
 For a pipeline like `cmd1 | cmd2 | cmd3`:
 
 1. **Create Pipes**: Allocate N-1 pipes for N commands
-2. **Fork Processes**: Create child process for each command
-3. **Setup I/O**: Use `dup2()` to redirect stdin/stdout through pipes
+2. **Fork Processes**: Create child process for each command; all of them join one process group led by the first
+3. **Setup I/O**: Use `dup2()` to redirect stdin/stdout through pipes, then close every pipe descriptor (a stray copy of a pipe end keeps readers from seeing EOF and writers from getting SIGPIPE)
 4. **Execute**: Call `execvp()` to replace child process image
-5. **Wait**: Parent waits for all children (unless background)
+5. **Wait**: Parent closes its pipe ends and waits for all children (unless background)
 
 ### 3. I/O Redirection
 
@@ -244,9 +244,10 @@ Redirection takes precedence over pipes when both are specified.
 
 ### 4. Signal Handling
 
-- **SIGINT (Ctrl+C)**: Handler sends signal to foreground process group
-- Parent shell ignores interrupt and continues REPL loop
-- Background processes are not affected by Ctrl+C
+- **SIGINT (Ctrl+C)**: Handler forwards the signal to the foreground pipeline's process group, so every command in the pipeline stops
+- The shell itself keeps running and continues the REPL loop
+- Background pipelines have their own process group and are not affected by Ctrl+C
+- Children restore default handling of SIGINT and SIGTSTP before `exec`
 
 ### 5. Background Execution
 
@@ -254,23 +255,37 @@ Commands ending with `&` execute in background:
 - Parent does not wait for completion
 - Process ID is printed
 - Shell immediately returns to prompt
+- Finished background jobs are reaped before the next prompt and reported as `[pid] Done`
 
-## Build Instructions
+## Building and Testing
+
+Linux or macOS. Requires a C11 compiler and `make`. CI runs on Ubuntu.
 
 ```bash
-# Compile
-gcc -Wall -Wextra -std=c11 -Iinclude src/shell.c src/parser.c -o shell
-
-# Run
-./shell
-
-# Example commands
-shell> ls -la
-shell> echo "hello" | grep "h"
-shell> ls > output.txt
-shell> cat < input.txt
-shell> sleep 5 &
+make build                # ./shell
+make run                  # start the shell
+make test                 # unit tests in tests/test_*.c
+make test-one T=parser    # one unit test
+make integration-test     # run ./shell on scripted input
+make check                # format-check, cppcheck, unit and integration tests
+make sanitize             # tests under ASan and UBSan
+make valgrind             # tests and the shell under valgrind
 ```
+
+Formatting uses `clang-format` 18.1.8 (`pipx install clang-format==18.1.8`), the version CI pins.
+
+Example session:
+
+```
+shell> ls -la
+shell> echo hello | grep h
+shell> ls > output.txt
+shell> sort < output.txt | head -n 3
+shell> sleep 5 &
+shell> exit
+```
+
+The prompt is only printed when standard input is a terminal, so `./shell < script.txt` runs a file of commands and prints only their output. The shell exits with the status of the last command.
 
 ## Features
 
@@ -281,3 +296,12 @@ shell> sleep 5 &
 - Background execution (`&`)
 - Signal handling (SIGINT/Ctrl+C)
 - Command parsing and tokenization
+
+## Limitations
+
+This is a teaching shell. Some things it deliberately leaves out:
+
+- Quotes group words into one argument but are not removed: `echo "a b"` prints `"a b"`.
+- Operators must be separated by spaces: `ls|wc` is one word, `ls | wc` is a pipeline.
+- The only built-in is `exit`. There is no `cd`, variables, globbing, or `;`, `&&`, `||`.
+- No job control: no `fg`, `bg`, or `jobs`, and the terminal is never handed to a job with `tcsetpgrp()`.

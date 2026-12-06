@@ -12,54 +12,63 @@ The kernel uses process groups to determine which processes should receive termi
 
 ## Creating Process Groups
 
-The shell creates a new process group for each foreground pipeline. The first process in the pipeline becomes the group leader:
+The shell creates a new process group for each pipeline. The first process in the pipeline becomes the group leader, and every later command joins its group:
 
-```227:231:src/shell.c
-        // Set foreground process group for signal handling
-        if (!pipeline->commands[i].background && is_first) {
-            g_foreground_pgid = pid;
-            setpgid(pid, pid);
-        }
+```258:265:src/shell.c
+    pids[i] = pid;
+    if (pgid == 0)
+      pgid = pid; // The first command leads the pipeline's process group
+    setpgid(pid, pgid);
+
+    // Only foreground pipelines receive the SIGINT the shell forwards.
+    if (!background)
+      g_foreground_pgid = pgid;
 ```
 
-The `setpgid(pid, pid)` call sets the process group ID of the process `pid` to `pid`, making it the leader of a new group. The first argument is the process ID, and the second is the desired group ID. By setting both to the same value, we make that process the leader.
+The `setpgid(pid, pgid)` call moves process `pid` into group `pgid`. For the first command `pgid` is its own process ID, which makes it the leader of a new group.
 
-This must be done carefully. There's a race condition: if the parent sets the group before the child calls `setpgid()`, they might conflict. The proper way is to call `setpgid()` in both parent and child, but the current implementation only does it in the parent for simplicity.
+There is a race: after `fork()`, either the parent or the child may run first. If the child runs `exec` before the parent has called `setpgid`, the new program starts in the wrong group for a moment. The standard solution, used here, is to make the same call in both processes. Whichever runs first does the work, and the second call changes nothing.
 
 ## Process Group Inheritance
 
 When a process forks, the child initially belongs to the same process group as the parent. This is why the shell must explicitly create new groups. Without `setpgid()`, all child processes would remain in the shell's process group, and Ctrl+C would kill the shell itself.
 
-After forking, the child should also call `setpgid()` to join the new group. This ensures the group is set up correctly even if there's a race between parent and child. The current implementation doesn't do this in the child, which works but isn't ideal.
+The child therefore joins the group itself, first thing after `fork()`, and resets its signal handling:
+
+```148:157:src/shell.c
+  if (pid == 0) {
+    // Child process. All commands of a pipeline share one process group, so
+    // that SIGINT reaches every one of them. The parent makes the same
+    // setpgid call; whichever runs first wins the race harmlessly.
+    setpgid(0, pgid);
+
+    // The shell catches SIGINT and ignores SIGTSTP. Ignored signals stay
+    // ignored across exec, so restore the defaults for the new program.
+    signal(SIGINT, SIG_DFL);
+    signal(SIGTSTP, SIG_DFL);
+```
+
+`setpgid(0, 0)` (for the first command, where `pgid` is still 0) means "make me the leader of a new group". Resetting the signals matters because `exec` keeps signals that are ignored as ignored. Without it, every program started by the shell would ignore Ctrl+Z, just as the shell does.
 
 ## Foreground vs Background Groups
 
-Foreground process groups receive terminal generated signals. Background groups do not. This is how the shell protects background jobs from Ctrl+C.
+Background pipelines get their own process group too, but the shell never records it in `g_foreground_pgid`. When the user presses Ctrl+C, the shell forwards SIGINT only to the foreground group, so background jobs keep running.
 
-The shell only creates process groups for foreground commands:
+Finished background jobs are collected before each prompt with `waitpid(-1, &status, WNOHANG)`, which prints `[pid] Done`. Without this, each finished background process would remain a zombie until the shell exits.
 
-```127:129:src/shell.c
-        // Set process group for signal handling
-        if (!cmd->background) {
-            setpgid(0, 0);
-        }
-```
-
-Background commands don't get their own process group in the current implementation. They remain in the shell's group, but since they're not the foreground group, they won't receive terminal signals.
-
-A more complete implementation would move background processes to their own groups and track them separately. This would enable job control features like bringing background jobs to the foreground.
+A more complete implementation would also track background groups in a job table. This would enable job control features like bringing background jobs to the foreground.
 
 ## Signal Delivery to Process Groups
 
 When the user presses Ctrl+C, the terminal sends SIGINT to the foreground process group. The shell's signal handler then forwards this signal:
 
-```24:30:src/shell.c
+```27:33:src/shell.c
 static void sigint_handler(int sig) {
-    (void)sig;
-    g_interrupted = 1;
-    if (g_foreground_pgid > 0) {
-        kill(-g_foreground_pgid, SIGINT);
-    }
+  (void)sig;
+  g_interrupted = 1;
+  if (g_foreground_pgid > 0) {
+    kill(-(pid_t)g_foreground_pgid, SIGINT);
+  }
 }
 ```
 
@@ -73,16 +82,15 @@ Process groups are created when a foreground pipeline starts and destroyed when 
 
 The shell tracks the foreground group ID in `g_foreground_pgid`. This is set when the first process in a foreground pipeline is created and cleared when the pipeline completes:
 
-```255:260:src/shell.c
-        g_foreground_pgid = 0;
-    } else {
-        // Background execution - don't wait, just print PID
-        printf("[%d]\n", (int)pids[num_cmds - 1]);
-        g_foreground_pgid = 0;
-    }
+```298:302:src/shell.c
+    g_foreground_pgid = 0;
+  } else {
+    // Background execution - don't wait, just print PID. The job is reaped
+    // later by reap_background_jobs().
+    printf("[%d]\n", (int)pids[num_cmds - 1]);
 ```
 
-After waiting for foreground processes or starting background ones, the shell clears the foreground group ID. This ensures the signal handler doesn't try to signal a group that no longer exists.
+After waiting for foreground processes, the shell clears the foreground group ID. This ensures the signal handler doesn't try to signal a group that no longer exists. A background pipeline never sets it.
 
 ## Job Control Concepts
 

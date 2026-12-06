@@ -27,24 +27,20 @@ The `dup2()` system call is the primary tool for file descriptor management in t
 
 Here's how the shell uses it for pipe setup:
 
-```131:147:src/shell.c
-        // Setup pipe input (if not first command)
-        if (!is_first && input_fd != -1) {
-            if (dup2(input_fd, STDIN_FILENO) == -1) {
-                perror("dup2 input");
-                exit(1);
-            }
-            close(input_fd);
-        }
+```159:171:src/shell.c
+    if (input_fd != -1 && dup2(input_fd, STDIN_FILENO) == -1) {
+      perror("dup2 input");
+      _exit(1);
+    }
+    if (output_fd != -1 && dup2(output_fd, STDOUT_FILENO) == -1) {
+      perror("dup2 output");
+      _exit(1);
+    }
 
-        // Setup pipe output (if not last command)
-        if (!is_last && output_fd != -1) {
-            if (dup2(output_fd, STDOUT_FILENO) == -1) {
-                perror("dup2 output");
-                exit(1);
-            }
-            close(output_fd);
-        }
+    // Close every pipe descriptor, not only our own two. A copy of a pipe's
+    // write end left open in any process means its reader never sees EOF,
+    // and a copy of a read end means its writer never gets SIGPIPE.
+    close_pipes(pipe_fds, num_pipes);
 ```
 
 The `dup2(oldfd, newfd)` call does two things atomically:
@@ -83,11 +79,11 @@ When child1 exits and closes stdout, `pipe[1]`'s count reaches 0 and the write e
 
 ## Why Close After dup2
 
-After calling `dup2()`, the shell immediately closes the original descriptor. This seems redundant since we just duplicated it, but it's necessary for several reasons.
+After calling `dup2()`, the child closes the original descriptor, and in fact every pipe descriptor of the pipeline (`close_pipes()`). This seems redundant since we just duplicated it, but it's necessary for several reasons.
 
 First, it prevents descriptor leaks. Each process has a limited number of descriptors available. If we don't close the original, we're wasting a descriptor slot.
 
-Second, for pipes, closing is essential for proper EOF signaling. A pipe only signals EOF to readers when all writers close their descriptors. If we keep the original descriptor open, the pipe never sees EOF even after the duplicated descriptor closes.
+Second, for pipes, closing is essential for proper EOF signaling. A pipe only signals EOF to readers when all writers close their descriptors. If we keep the original descriptor open, the pipe never sees EOF even after the duplicated descriptor closes. The same applies to the pipes of other stages: all pipes are created before the first fork, so each child inherits all of them and must close the ones it does not use. A child that keeps a read end open also stops the writer from ever getting SIGPIPE.
 
 Third, it makes the code clearer. After `dup2()`, we only need the new descriptor. Closing the old one makes this explicit and prevents accidental use of the wrong descriptor.
 
@@ -95,20 +91,21 @@ Third, it makes the code clearer. After `dup2()`, we only need the new descripto
 
 The order in which descriptors are set up matters. The shell sets up pipes first, then redirection. This means redirection can override pipe connections:
 
-```149:161:src/shell.c
-        // Setup input redirection (overrides pipe input)
-        if (cmd->input_file) {
-            if (setup_input_redirection(cmd->input_file) == -1) {
-                exit(1);
-            }
-        }
+```173:186:src/shell.c
+    // Setup input redirection (overrides pipe input)
+    if (cmd->input_file) {
+      if (setup_input_redirection(cmd->input_file) == -1) {
+        _exit(1);
+      }
+    }
 
-        // Setup output redirection (overrides pipe output)
-        if (cmd->output_file) {
-            if (setup_output_redirection(cmd->output_file, cmd->append_output) == -1) {
-                exit(1);
-            }
-        }
+    // Setup output redirection (overrides pipe output)
+    if (cmd->output_file) {
+      if (setup_output_redirection(cmd->output_file, cmd->append_output) ==
+          -1) {
+        _exit(1);
+      }
+    }
 ```
 
 If we set up redirection first, then pipes, the pipes would override the redirection. By doing pipes first, then redirection, we ensure that explicit redirection takes precedence, which matches standard shell behavior.

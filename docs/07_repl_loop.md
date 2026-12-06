@@ -8,69 +8,91 @@ The REPL is deceptively simple. It's just a while loop that does the same three 
 
 The REPL is implemented as a simple while loop in `shell_main()`:
 
-```271:333:src/shell.c
+```330:414:src/shell.c
 int shell_main(void) {
-    char line[MAX_LINE_LEN];
-    int exit_status = 0;
+  char line[MAX_LINE_LEN];
+  int exit_status = 0;
+  // Like other shells, only prompt when a person is typing. This keeps the
+  // output clean when commands come from a file or a pipe.
+  bool interactive = isatty(STDIN_FILENO);
 
-    setup_signal_handlers();
+  setup_signal_handlers();
 
-    while (1) {
-        // Reset interrupt flag
-        g_interrupted = 0;
+  while (1) {
+    // Reset interrupt flag
+    g_interrupted = 0;
 
-        // Print prompt
-        printf("shell> ");
-        fflush(stdout);
+    reap_background_jobs();
 
-        // Read command line
-        if (!fgets(line, sizeof(line), stdin)) {
-            if (feof(stdin)) {
-                printf("\n");
-                break; // EOF (Ctrl+D)
-            }
-            if (ferror(stdin)) {
-                perror("fgets");
-                break;
-            }
-        }
-
-        // Remove newline
-        size_t len = strlen(line);
-        if (len > 0 && line[len - 1] == '\n') {
-            line[len - 1] = '\0';
-        }
-
-        // Skip empty lines
-        if (strlen(line) == 0) continue;
-
-        // Handle built-in commands
-        if (strcmp(line, "exit") == 0) {
-            break;
-        }
-
-        // Parse command
-        pipeline_t pipeline;
-        if (parse_command(line, &pipeline) == -1) {
-            fprintf(stderr, "Parse error\n");
-            continue;
-        }
-
-        if (pipeline.num_commands == 0) {
-            continue;
-        }
-
-        // Execute pipeline
-        exit_status = execute_pipeline(&pipeline);
-        free_pipeline(&pipeline);
-
-        // Check for interrupt
-        if (g_interrupted) {
-            g_interrupted = 0;
-        }
+    // Print prompt
+    if (interactive) {
+      printf("shell> ");
+      fflush(stdout);
     }
 
-    return exit_status;
+    // Read command line
+    if (!fgets(line, sizeof(line), stdin)) {
+      if (ferror(stdin) && errno == EINTR) {
+        clearerr(stdin); // Ctrl+C at the prompt
+        if (interactive)
+          printf("\n");
+        continue;
+      }
+      if (ferror(stdin))
+        perror("fgets");
+      if (interactive)
+        printf("\n");
+      break; // EOF (Ctrl+D) or read error
+    }
+
+    // Remove newline
+    size_t len = strlen(line);
+    if (len > 0 && line[len - 1] == '\n') {
+      line[len - 1] = '\0';
+    } else if (!feof(stdin)) {
+      // The line did not fit in the buffer: discard the rest of it rather
+      // than running its tail as a separate command.
+      int c;
+      while ((c = getchar()) != EOF && c != '\n') {
+      }
+      fprintf(stderr, "Line too long (limit %d characters)\n",
+              MAX_LINE_LEN - 1);
+      exit_status = 1;
+      continue;
+    }
+
+    // Skip empty lines
+    if (strlen(line) == 0)
+      continue;
+
+    // Handle built-in commands
+    if (strcmp(line, "exit") == 0) {
+      break;
+    }
+
+    // Parse command
+    pipeline_t pipeline;
+    if (parse_command(line, &pipeline) == -1) {
+      fprintf(stderr, "Parse error\n");
+      exit_status = 2;
+      continue;
+    }
+
+    if (pipeline.num_commands == 0) {
+      continue;
+    }
+
+    // Execute pipeline
+    exit_status = execute_pipeline(&pipeline);
+    free_pipeline(&pipeline);
+
+    // Check for interrupt
+    if (g_interrupted) {
+      g_interrupted = 0;
+    }
+  }
+
+  return exit_status;
 }
 ```
 
@@ -78,7 +100,7 @@ The loop runs indefinitely until explicitly broken. Each iteration follows the s
 
 ## Prompt Display
 
-The shell prints a simple prompt before each command. The prompt is minimal: just `shell> ` followed by a space. Production shells typically show more information like the current directory, username, or hostname, but a simple prompt is sufficient for a basic shell.
+The shell prints a simple prompt before each command, but only when standard input is a terminal (`isatty(STDIN_FILENO)`). When commands come from a file or a pipe, as in `./shell < script.txt`, no prompt is printed, so the output contains only what the commands print. The prompt is minimal: just `shell> ` followed by a space. Production shells typically show more information like the current directory, username, or hostname, but a simple prompt is sufficient for a basic shell.
 
 The `fflush(stdout)` call is important. It ensures the prompt appears immediately, even if stdout is buffered. Without this, the prompt might not show until a newline is printed, making the shell feel unresponsive. Users expect to see the prompt as soon as they're ready to type.
 
@@ -93,6 +115,8 @@ Errors reading from stdin are rare but possible. If the terminal is closed or th
 ## Processing the Input
 
 After reading, the shell removes the newline character. `fgets()` includes the newline in the buffer if it fits, but the shell doesn't need it. Removing it simplifies later string comparisons and parsing.
+
+If there is no newline and the input has not ended, the line was longer than the buffer. The shell reads and discards the rest of the line and reports an error. Otherwise the remainder would be read as if it were a separate command.
 
 Empty lines are skipped with a continue statement. This prevents the shell from trying to parse and execute nothing, which would waste cycles. The check happens after newline removal, so lines containing only whitespace become empty and are also skipped.
 

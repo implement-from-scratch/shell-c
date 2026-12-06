@@ -23,24 +23,25 @@ Input redirection makes a command read from a file instead of the terminal. The 
 
 Here's how the shell implements this:
 
-```54:71:src/shell.c
+```57:75:src/shell.c
 static int setup_input_redirection(const char *input_file) {
-    if (!input_file) return -1;
+  if (!input_file)
+    return -1;
 
-    int fd = open(input_file, O_RDONLY);
-    if (fd == -1) {
-        perror(input_file);
-        return -1;
-    }
+  int fd = open(input_file, O_RDONLY);
+  if (fd == -1) {
+    perror(input_file);
+    return -1;
+  }
 
-    if (dup2(fd, STDIN_FILENO) == -1) {
-        perror("dup2");
-        close(fd);
-        return -1;
-    }
-
+  if (dup2(fd, STDIN_FILENO) == -1) {
+    perror("dup2");
     close(fd);
-    return 0;
+    return -1;
+  }
+
+  close(fd);
+  return 0;
 }
 ```
 
@@ -62,31 +63,32 @@ After `dup2(fd, STDIN_FILENO)`, both `fd` and `STDIN_FILENO` refer to the same f
 
 Output redirection works similarly but with different file open flags. The `>` operator truncates the file (empties it if it exists), and `>>` appends to it.
 
-```79:103:src/shell.c
+```83:108:src/shell.c
 static int setup_output_redirection(const char *output_file, bool append) {
-    if (!output_file) return -1;
+  if (!output_file)
+    return -1;
 
-    int flags = O_WRONLY | O_CREAT;
-    if (append) {
-        flags |= O_APPEND;
-    } else {
-        flags |= O_TRUNC;
-    }
+  int flags = O_WRONLY | O_CREAT;
+  if (append) {
+    flags |= O_APPEND;
+  } else {
+    flags |= O_TRUNC;
+  }
 
-    int fd = open(output_file, flags, 0644);
-    if (fd == -1) {
-        perror(output_file);
-        return -1;
-    }
+  int fd = open(output_file, flags, 0644);
+  if (fd == -1) {
+    perror(output_file);
+    return -1;
+  }
 
-    if (dup2(fd, STDOUT_FILENO) == -1) {
-        perror("dup2");
-        close(fd);
-        return -1;
-    }
-
+  if (dup2(fd, STDOUT_FILENO) == -1) {
+    perror("dup2");
     close(fd);
-    return 0;
+    return -1;
+  }
+
+  close(fd);
+  return 0;
 }
 ```
 
@@ -100,20 +102,21 @@ After opening and duplicating, the process works the same way: the original desc
 
 Redirection setup happens in the child process after forking but before executing the command:
 
-```149:161:src/shell.c
-        // Setup input redirection (overrides pipe input)
-        if (cmd->input_file) {
-            if (setup_input_redirection(cmd->input_file) == -1) {
-                exit(1);
-            }
-        }
+```173:186:src/shell.c
+    // Setup input redirection (overrides pipe input)
+    if (cmd->input_file) {
+      if (setup_input_redirection(cmd->input_file) == -1) {
+        _exit(1);
+      }
+    }
 
-        // Setup output redirection (overrides pipe output)
-        if (cmd->output_file) {
-            if (setup_output_redirection(cmd->output_file, cmd->append_output) == -1) {
-                exit(1);
-            }
-        }
+    // Setup output redirection (overrides pipe output)
+    if (cmd->output_file) {
+      if (setup_output_redirection(cmd->output_file, cmd->append_output) ==
+          -1) {
+        _exit(1);
+      }
+    }
 ```
 
 This is important. The redirection happens in the child, so it only affects that one command. The parent shell's file descriptors are unchanged. After the child exits, the parent's stdin and stdout are still connected to the terminal.

@@ -10,7 +10,8 @@ Common signals include:
 - SIGINT: Interrupt signal (Ctrl+C)
 - SIGTERM: Termination request
 - SIGKILL: Forceful kill (cannot be caught)
-- SIGSTOP: Stop execution (Ctrl+Z)
+- SIGTSTP: Stop request from the terminal (Ctrl+Z); can be caught or ignored
+- SIGSTOP: Stop execution (cannot be caught)
 
 The shell needs to handle SIGINT specially. When the user presses Ctrl+C, they want to interrupt the running command, not kill the shell itself. The shell must forward the signal to the command while continuing to operate.
 
@@ -18,19 +19,19 @@ The shell needs to handle SIGINT specially. When the user presses Ctrl+C, they w
 
 The shell registers a signal handler using `sigaction()`, which provides more control than the older `signal()` function:
 
-```35:47:src/shell.c
+```38:50:src/shell.c
 void setup_signal_handlers(void) {
-    struct sigaction sa;
-    sa.sa_handler = sigint_handler;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = SA_RESTART;
+  struct sigaction sa;
+  sa.sa_handler = sigint_handler;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = SA_RESTART;
 
-    if (sigaction(SIGINT, &sa, NULL) == -1) {
-        perror("sigaction");
-    }
+  if (sigaction(SIGINT, &sa, NULL) == -1) {
+    perror("sigaction");
+  }
 
-    // Ignore SIGTSTP (Ctrl+Z) for now
-    signal(SIGTSTP, SIG_IGN);
+  // Ignore SIGTSTP (Ctrl+Z) for now
+  signal(SIGTSTP, SIG_IGN);
 }
 ```
 
@@ -44,13 +45,13 @@ The signal handler must be async signal safe. It can only call functions that ar
 
 Here's the shell's SIGINT handler:
 
-```24:30:src/shell.c
+```27:33:src/shell.c
 static void sigint_handler(int sig) {
-    (void)sig;
-    g_interrupted = 1;
-    if (g_foreground_pgid > 0) {
-        kill(-g_foreground_pgid, SIGINT);
-    }
+  (void)sig;
+  g_interrupted = 1;
+  if (g_foreground_pgid > 0) {
+    kill(-(pid_t)g_foreground_pgid, SIGINT);
+  }
 }
 ```
 
@@ -64,12 +65,15 @@ Process groups are used to manage signal delivery. When you press Ctrl+C, the te
 
 The shell sets up process groups like this:
 
-```227:231:src/shell.c
-        // Set foreground process group for signal handling
-        if (!pipeline->commands[i].background && is_first) {
-            g_foreground_pgid = pid;
-            setpgid(pid, pid);
-        }
+```258:265:src/shell.c
+    pids[i] = pid;
+    if (pgid == 0)
+      pgid = pid; // The first command leads the pipeline's process group
+    setpgid(pid, pgid);
+
+    // Only foreground pipelines receive the SIGINT the shell forwards.
+    if (!background)
+      g_foreground_pgid = pgid;
 ```
 
 The first process in a foreground pipeline becomes the process group leader. All processes in that pipeline should be in the same group. When Ctrl+C is pressed, the signal goes to the entire group.
@@ -80,76 +84,95 @@ The `setpgid(pid, pid)` call sets the process group ID. The first argument is th
 
 Background processes should not receive SIGINT from Ctrl+C. The shell only sets the foreground process group for foreground commands:
 
-```127:129:src/shell.c
-        // Set process group for signal handling
-        if (!cmd->background) {
-            setpgid(0, 0);
-        }
+```149:152:src/shell.c
+    // Child process. All commands of a pipeline share one process group, so
+    // that SIGINT reaches every one of them. The parent makes the same
+    // setpgid call; whichever runs first wins the race harmlessly.
+    setpgid(0, pgid);
 ```
 
-Background commands don't create a new process group or set the foreground group ID. They remain in the shell's process group, but since they're not the foreground group, they won't receive terminal generated signals.
+Background pipelines get their own process group as well, but they never set the foreground group ID. The shell only forwards SIGINT to `g_foreground_pgid`, so Ctrl+C does not reach background jobs.
 
-This is a simplification. A full implementation would move background processes to their own process groups and manage them separately. The current code works for basic use cases but doesn't provide complete job control.
+This is a simplification. The shell never hands the terminal to a job with `tcsetpgrp()`; the terminal's foreground group stays the shell's own, and the shell forwards SIGINT itself. A full implementation would give the terminal to the foreground job and track every job in a table, which is what job control needs.
 
 ## The Interrupt Flag
 
 The shell checks the interrupt flag in the REPL loop:
 
-```277:329:src/shell.c
-    while (1) {
-        // Reset interrupt flag
-        g_interrupted = 0;
+```339:411:src/shell.c
+  while (1) {
+    // Reset interrupt flag
+    g_interrupted = 0;
 
-        // Print prompt
-        printf("shell> ");
-        fflush(stdout);
+    reap_background_jobs();
 
-        // Read command line
-        if (!fgets(line, sizeof(line), stdin)) {
-            if (feof(stdin)) {
-                printf("\n");
-                break; // EOF (Ctrl+D)
-            }
-            if (ferror(stdin)) {
-                perror("fgets");
-                break;
-            }
-        }
-
-        // Remove newline
-        size_t len = strlen(line);
-        if (len > 0 && line[len - 1] == '\n') {
-            line[len - 1] = '\0';
-        }
-
-        // Skip empty lines
-        if (strlen(line) == 0) continue;
-
-        // Handle built-in commands
-        if (strcmp(line, "exit") == 0) {
-            break;
-        }
-
-        // Parse command
-        pipeline_t pipeline;
-        if (parse_command(line, &pipeline) == -1) {
-            fprintf(stderr, "Parse error\n");
-            continue;
-        }
-
-        if (pipeline.num_commands == 0) {
-            continue;
-        }
-
-        // Execute pipeline
-        exit_status = execute_pipeline(&pipeline);
-        free_pipeline(&pipeline);
-
-        // Check for interrupt
-        if (g_interrupted) {
-            g_interrupted = 0;
-        }
+    // Print prompt
+    if (interactive) {
+      printf("shell> ");
+      fflush(stdout);
     }
+
+    // Read command line
+    if (!fgets(line, sizeof(line), stdin)) {
+      if (ferror(stdin) && errno == EINTR) {
+        clearerr(stdin); // Ctrl+C at the prompt
+        if (interactive)
+          printf("\n");
+        continue;
+      }
+      if (ferror(stdin))
+        perror("fgets");
+      if (interactive)
+        printf("\n");
+      break; // EOF (Ctrl+D) or read error
+    }
+
+    // Remove newline
+    size_t len = strlen(line);
+    if (len > 0 && line[len - 1] == '\n') {
+      line[len - 1] = '\0';
+    } else if (!feof(stdin)) {
+      // The line did not fit in the buffer: discard the rest of it rather
+      // than running its tail as a separate command.
+      int c;
+      while ((c = getchar()) != EOF && c != '\n') {
+      }
+      fprintf(stderr, "Line too long (limit %d characters)\n",
+              MAX_LINE_LEN - 1);
+      exit_status = 1;
+      continue;
+    }
+
+    // Skip empty lines
+    if (strlen(line) == 0)
+      continue;
+
+    // Handle built-in commands
+    if (strcmp(line, "exit") == 0) {
+      break;
+    }
+
+    // Parse command
+    pipeline_t pipeline;
+    if (parse_command(line, &pipeline) == -1) {
+      fprintf(stderr, "Parse error\n");
+      exit_status = 2;
+      continue;
+    }
+
+    if (pipeline.num_commands == 0) {
+      continue;
+    }
+
+    // Execute pipeline
+    exit_status = execute_pipeline(&pipeline);
+    free_pipeline(&pipeline);
+
+    // Check for interrupt
+    if (g_interrupted) {
+      g_interrupted = 0;
+    }
+  }
 ```
 
 The flag is reset at the start of each loop iteration. After command execution, the shell checks the flag, though it doesn't take any special action. The flag is mainly useful for tracking that an interrupt occurred, which could be used for cleanup or status reporting.

@@ -263,7 +263,8 @@ static int test_parse_quoted_strings(void) {
   // Check if the argument contains "hello world" (with or without quotes)
   if (strstr(pipeline.commands[0].argv[1], "hello world") == NULL &&
       strcmp(pipeline.commands[0].argv[1], "\"hello world\"") != 0) {
-    fprintf(stderr, "test_parse_quoted_strings: quoted string mismatch, got '%s'\n",
+    fprintf(stderr,
+            "test_parse_quoted_strings: quoted string mismatch, got '%s'\n",
             pipeline.commands[0].argv[1]);
     free_pipeline(&pipeline);
     return 1;
@@ -323,7 +324,8 @@ static int test_parse_comment(void) {
  */
 static int test_parse_complex_pipeline(void) {
   pipeline_t pipeline;
-  int result = parse_command("cat < input.txt | grep test > output.txt", &pipeline);
+  int result =
+      parse_command("cat < input.txt | grep test > output.txt", &pipeline);
 
   if (result != 0) {
     fprintf(stderr, "test_parse_complex_pipeline: parse failed\n");
@@ -338,20 +340,92 @@ static int test_parse_complex_pipeline(void) {
 
   if (pipeline.commands[0].input_file == NULL ||
       strcmp(pipeline.commands[0].input_file, "input.txt") != 0) {
-    fprintf(stderr, "test_parse_complex_pipeline: first command input mismatch\n");
+    fprintf(stderr,
+            "test_parse_complex_pipeline: first command input mismatch\n");
     free_pipeline(&pipeline);
     return 1;
   }
 
   if (pipeline.commands[1].output_file == NULL ||
       strcmp(pipeline.commands[1].output_file, "output.txt") != 0) {
-    fprintf(stderr, "test_parse_complex_pipeline: second command output mismatch\n");
+    fprintf(stderr,
+            "test_parse_complex_pipeline: second command output mismatch\n");
     free_pipeline(&pipeline);
     return 1;
   }
 
   free_pipeline(&pipeline);
   return 0;
+}
+
+/**
+ * @brief Inputs that must be rejected, without leaking memory
+ * @return Number of failures
+ */
+static int test_parse_errors(void) {
+  const char *bad[] = {
+      "ls |",         /* pipe with nothing after it */
+      "ls | | wc",    /* empty command between pipes */
+      "| wc",         /* empty command before a pipe */
+      "cat <",        /* redirection without a file */
+      "echo hi >",    /* redirection without a file */
+      "echo hi >> |", /* operator where a file name belongs */
+      "> out.txt",    /* redirection without a command */
+      "&",            /* background without a command */
+  };
+  int failures = 0;
+  for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+    pipeline_t pipeline;
+    if (parse_command(bad[i], &pipeline) != -1) {
+      fprintf(stderr, "test_parse_errors: '%s' was accepted\n", bad[i]);
+      free_pipeline(&pipeline);
+      failures++;
+    } else if (pipeline.commands != NULL || pipeline.num_commands != 0) {
+      fprintf(stderr, "test_parse_errors: '%s' left a partial pipeline\n",
+              bad[i]);
+      failures++;
+    }
+  }
+  return failures;
+}
+
+/**
+ * @brief A repeated redirection keeps the last file (and frees the first)
+ * @return 0 on success, 1 on failure
+ */
+static int test_parse_repeated_redirection(void) {
+  pipeline_t pipeline;
+  if (parse_command("echo hi > a.txt > b.txt", &pipeline) != 0) {
+    fprintf(stderr, "test_parse_repeated_redirection: parse failed\n");
+    return 1;
+  }
+  int failed = pipeline.commands[0].output_file == NULL ||
+               strcmp(pipeline.commands[0].output_file, "b.txt") != 0;
+  if (failed)
+    fprintf(stderr, "test_parse_repeated_redirection: expected b.txt\n");
+  free_pipeline(&pipeline);
+  return failed;
+}
+
+/**
+ * @brief Three commands, each with its own arguments
+ * @return 0 on success, 1 on failure
+ */
+static int test_parse_three_stage_pipeline(void) {
+  pipeline_t pipeline;
+  if (parse_command("cat file | grep -v x | wc -l", &pipeline) != 0) {
+    fprintf(stderr, "test_parse_three_stage_pipeline: parse failed\n");
+    return 1;
+  }
+  int failed = pipeline.num_commands != 3 ||
+               strcmp(pipeline.commands[1].argv[0], "grep") != 0 ||
+               strcmp(pipeline.commands[1].argv[1], "-v") != 0 ||
+               strcmp(pipeline.commands[2].argv[1], "-l") != 0 ||
+               pipeline.commands[2].argv[2] != NULL;
+  if (failed)
+    fprintf(stderr, "test_parse_three_stage_pipeline: wrong structure\n");
+  free_pipeline(&pipeline);
+  return failed;
 }
 
 /**
@@ -374,6 +448,9 @@ int main(void) {
   failures += test_parse_empty_line();
   failures += test_parse_comment();
   failures += test_parse_complex_pipeline();
+  failures += test_parse_errors();
+  failures += test_parse_repeated_redirection();
+  failures += test_parse_three_stage_pipeline();
 
   if (failures == 0) {
     printf("All parser tests passed!\n");

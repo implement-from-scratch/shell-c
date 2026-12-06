@@ -36,12 +36,14 @@ static int test_free_pipeline_cleanup(void) {
   free_pipeline(&pipeline);
 
   if (pipeline.commands != NULL) {
-    fprintf(stderr, "test_free_pipeline_cleanup: commands not NULL after free\n");
+    fprintf(stderr,
+            "test_free_pipeline_cleanup: commands not NULL after free\n");
     return 1;
   }
 
   if (pipeline.num_commands != 0) {
-    fprintf(stderr, "test_free_pipeline_cleanup: num_commands not zero after free\n");
+    fprintf(stderr,
+            "test_free_pipeline_cleanup: num_commands not zero after free\n");
     return 1;
   }
 
@@ -62,7 +64,8 @@ static int test_free_pipeline_multiple_commands(void) {
   }
 
   if (pipeline.num_commands != 4) {
-    fprintf(stderr, "test_free_pipeline_multiple_commands: expected 4 commands\n");
+    fprintf(stderr,
+            "test_free_pipeline_multiple_commands: expected 4 commands\n");
     free_pipeline(&pipeline);
     return 1;
   }
