@@ -22,7 +22,7 @@ TEST_SRCS := $(wildcard tests/test_*.c)
 TEST_BINS := $(TEST_SRCS:tests/%.c=$(BUILD_DIR)/%)
 FORMAT_FILES := $(wildcard src/*.c include/*.h tests/*.c)
 
-.PHONY: all build test test-one integration-test check format format-check lint sanitize docker-check \
+.PHONY: all build test test-one integration-test check docs-check format format-check lint sanitize docker-check \
 	valgrind coverage run clean help
 
 all: build
@@ -53,7 +53,7 @@ test-one: $(BUILD_DIR)/test_$(T)
 integration-test: $(TARGET)
 	./tests/integration.sh ./$(TARGET)
 
-check: format-check lint test integration-test
+check: format-check lint docs-check test integration-test
 
 format:
 	clang-format -i $(FORMAT_FILES)
@@ -64,6 +64,10 @@ format-check:
 lint:
 	cppcheck --enable=warning,performance,portability --error-exitcode=1 --inline-suppr \
 		--suppress=missingIncludeSystem -D_POSIX_C_SOURCE=200809L -Iinclude src tests
+
+# Code quoted in docs/ must match the source (see the script for the rules).
+docs-check:
+	python3 scripts/check_doc_snippets.py
 
 sanitize:
 	$(MAKE) clean
@@ -101,7 +105,8 @@ help:
 	@echo "test              Build and run all unit tests"
 	@echo "test-one T=name   Run tests/test_<name>.c only"
 	@echo "integration-test  Run ./shell on scripted input"
-	@echo "check             format-check + lint + test + integration-test"
+	@echo "check             format-check + lint + docs-check + test + integration-test"
+	@echo "docs-check        Code quoted in docs/ matches the source"
 	@echo "sanitize          Run tests under ASan and UBSan"
 	@echo "valgrind          Run tests and the shell under valgrind"
 	@echo "docker-check      Run check and sanitize in the Dockerfile's image"

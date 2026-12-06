@@ -22,6 +22,8 @@ jobs:
         run: make format-check
       - name: cppcheck
         run: make lint
+      - name: Code quoted in the docs
+        run: make docs-check
 
   test:
     name: Build and test (${{ matrix.cc }})

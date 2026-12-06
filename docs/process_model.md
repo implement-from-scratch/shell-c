@@ -37,7 +37,7 @@ The critical step is using `dup2()` to redirect standard input/output:
 
 #### For Intermediate Commands (not first, not last):
 
-```c
+```c example
 // Child process for cmd2 in "cmd1 | cmd2 | cmd3"
 dup2(pipe1[0], STDIN_FILENO);   // Read from previous pipe
 dup2(pipe2[1], STDOUT_FILENO);  // Write to next pipe
@@ -45,7 +45,7 @@ dup2(pipe2[1], STDOUT_FILENO);  // Write to next pipe
 
 #### For First Command:
 
-```c
+```c example
 // Child process for cmd1
 dup2(pipe1[1], STDOUT_FILENO);  // Write to first pipe
 // STDIN_FILENO remains unchanged (reads from terminal)
@@ -53,7 +53,7 @@ dup2(pipe1[1], STDOUT_FILENO);  // Write to first pipe
 
 #### For Last Command:
 
-```c
+```c example
 // Child process for cmd3
 dup2(pipe2[0], STDIN_FILENO);   // Read from last pipe
 // STDOUT_FILENO remains unchanged (writes to terminal)
@@ -63,7 +63,7 @@ dup2(pipe2[0], STDIN_FILENO);   // Read from last pipe
 
 After duplication, the original pipe file descriptors are closed:
 
-```c
+```c example
 close(pipe1[0]);  // Close read end (no longer needed)
 close(pipe1[1]);  // Close write end (no longer needed)
 ```

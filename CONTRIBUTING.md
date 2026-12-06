@@ -47,3 +47,6 @@ All PRs must pass:
 - All tests must pass
 
 These checks are enforced via branch protection rules on `main`.
+
+## Documentation Code
+- Code quoted in `docs/` must match the source: `make docs-check` (run by `make check` and CI) fails when a ```` ```c ```` block is no longer in the code. Mark lines left out with `...`, and mark illustrative code that is not in the repository as ```` ```c example ````.
