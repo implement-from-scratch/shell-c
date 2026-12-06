@@ -16,16 +16,20 @@ This separation is crucial. If the shell ran commands in its own process, a bugg
 
 Here's how the shell uses `fork()`:
 
-```114:122:src/shell.c
+```134:146:src/shell.c
 static pid_t execute_command(const command_t *cmd, int input_fd, int output_fd,
-                             bool is_first, bool is_last) {
-    if (!cmd || !cmd->argv || !cmd->argv[0]) return -1;
+                             int (*pipe_fds)[2], size_t num_pipes, pid_t pgid) {
+  if (!cmd || !cmd->argv || !cmd->argv[0])
+    return -1;
 
-    pid_t pid = fork();
-    if (pid == -1) {
-        perror("fork");
-        return -1;
-    }
+  // Anything still buffered would be written twice: once by each process.
+  fflush(stdout);
+
+  pid_t pid = fork();
+  if (pid == -1) {
+    perror("fork");
+    return -1;
+  }
 ```
 
 The `fork()` call returns three possible values:
@@ -53,11 +57,12 @@ After forking, the child process is still running the shell's code. To run a use
 
 The shell uses `execvp()`, which is one variant of the `exec()` family:
 
-```163:166:src/shell.c
-        // Execute command
-        execvp(cmd->argv[0], cmd->argv);
-        perror(cmd->argv[0]);
-        exit(127); // Command not found
+```188:192:src/shell.c
+    // Execute command
+    execvp(cmd->argv[0], cmd->argv);
+    perror(cmd->argv[0]);
+    // _exit, not exit: exit would flush stdio buffers copied from the shell.
+    _exit(127); // Command not found
 ```
 
 The `v` in `execvp` means it takes an argument vector (an array of strings). The `p` means it searches the PATH environment variable to find the executable.
@@ -82,25 +87,25 @@ After forking, the parent process needs to wait for the child to finish. This se
 
 The shell uses `waitpid()` to wait for a specific child:
 
-```238:254:src/shell.c
-    if (!background) {
-        // Wait for all processes in foreground
-        for (size_t i = 0; i < num_cmds; i++) {
-            int status;
-            if (waitpid(pids[i], &status, 0) == -1) {
-                if (errno != ECHILD) {
-                    perror("waitpid");
-                }
-            } else if (i == num_cmds - 1) {
-                // Get exit status from last command
-                if (WIFEXITED(status)) {
-                    exit_status = WEXITSTATUS(status);
-                } else if (WIFSIGNALED(status)) {
-                    exit_status = 128 + WTERMSIG(status);
-                }
-            }
+```281:298:src/shell.c
+  if (!background) {
+    // Wait for all processes in foreground
+    for (size_t i = 0; i < num_cmds; i++) {
+      int status;
+      if (waitpid(pids[i], &status, 0) == -1) {
+        if (errno != ECHILD) {
+          perror("waitpid");
         }
-        g_foreground_pgid = 0;
+      } else if (i == num_cmds - 1) {
+        // Get exit status from last command
+        if (WIFEXITED(status)) {
+          exit_status = WEXITSTATUS(status);
+        } else if (WIFSIGNALED(status)) {
+          exit_status = 128 + WTERMSIG(status);
+        }
+      }
+    }
+    g_foreground_pgid = 0;
 ```
 
 `waitpid()` blocks until the specified process terminates. The second argument is a pointer to an integer where the wait status is stored. The third argument can include flags; we use 0 here to wait indefinitely.
@@ -113,21 +118,22 @@ For pipelines with multiple processes, the shell waits for all of them. However,
 
 When a process terminates, it doesn't disappear immediately. It becomes a zombie: a process that has finished executing but still has an entry in the process table. The zombie exists so the parent can read its exit status with `wait()`.
 
-If the parent never calls `wait()`, the zombie remains forever, consuming a slot in the process table. This is why the shell always waits for foreground processes. For background processes, the shell doesn't wait immediately, but the process will be reaped when the shell exits or when it eventually calls `wait()`.
+If the parent never calls `wait()`, the zombie remains forever, consuming a slot in the process table. This is why the shell always waits for foreground processes. For background processes, the shell doesn't wait immediately. Instead, before printing each prompt it calls `waitpid(-1, &status, WNOHANG)` in a loop, which collects every background process that has finished without blocking on those still running.
 
 ## Background Execution
 
 When a command ends with `&`, the shell runs it in the background. The shell doesn't wait for it to finish:
 
-```256:260:src/shell.c
-    } else {
-        // Background execution - don't wait, just print PID
-        printf("[%d]\n", (int)pids[num_cmds - 1]);
-        g_foreground_pgid = 0;
-    }
+```299:304:src/shell.c
+  } else {
+    // Background execution - don't wait, just print PID. The job is reaped
+    // later by reap_background_jobs().
+    printf("[%d]\n", (int)pids[num_cmds - 1]);
+    fflush(stdout);
+  }
 ```
 
-The shell prints the process ID and immediately returns to the prompt. The command continues running in the background. The shell doesn't track when it finishes. In a production shell, you'd implement job control to track background jobs and allow bringing them to the foreground.
+The shell prints the process ID and immediately returns to the prompt. The command continues running in the background. When it finishes, the shell reaps it before the next prompt and prints `[pid] Done`. In a production shell, you'd implement job control to track background jobs and allow bringing them to the foreground.
 
 ## Process Groups
 
@@ -135,12 +141,15 @@ Process groups are used to manage signals. When you press Ctrl+C, the terminal s
 
 The shell sets up process groups like this:
 
-```227:231:src/shell.c
-        // Set foreground process group for signal handling
-        if (!pipeline->commands[i].background && is_first) {
-            g_foreground_pgid = pid;
-            setpgid(pid, pid);
-        }
+```258:265:src/shell.c
+    pids[i] = pid;
+    if (pgid == 0)
+      pgid = pid; // The first command leads the pipeline's process group
+    setpgid(pid, pgid);
+
+    // Only foreground pipelines receive the SIGINT the shell forwards.
+    if (!background)
+      g_foreground_pgid = pgid;
 ```
 
 The first process in a foreground pipeline becomes the process group leader. All processes in that pipeline should be in the same group. When Ctrl+C is pressed, the signal goes to the entire group.

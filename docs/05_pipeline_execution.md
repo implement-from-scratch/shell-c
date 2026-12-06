@@ -16,16 +16,17 @@ The `pipe()` system call creates a pipe and returns two file descriptors: one fo
 
 For a pipeline with N commands, the shell needs N-1 pipes. Each pipe connects one command to the next. Here's how the shell creates them:
 
-```191:199:src/shell.c
-    // Create pipes for multi-command pipelines
-    for (size_t i = 0; i < num_cmds - 1; i++) {
-        if (pipe(pipe_fds[i]) == -1) {
-            perror("pipe");
-            free(pids);
-            free(pipe_fds);
-            return 1;
-        }
+```223:232:src/shell.c
+  // Create pipes for multi-command pipelines
+  for (size_t i = 0; i < num_pipes; i++) {
+    if (pipe(pipe_fds[i]) == -1) {
+      perror("pipe");
+      close_pipes(pipe_fds, num_pipes);
+      free(pids);
+      free(pipe_fds);
+      return 1;
     }
+  }
 ```
 
 The `pipe()` function takes an array of two integers and fills them with file descriptors. `pipe_fds[i][0]` is the read end, and `pipe_fds[i][1]` is the write end. Both are initially open in the parent process.
@@ -38,41 +39,45 @@ After forking, each child process needs its pipe file descriptors connected to s
 
 The shell uses `dup2()` to make this connection:
 
-```131:147:src/shell.c
-        // Setup pipe input (if not first command)
-        if (!is_first && input_fd != -1) {
-            if (dup2(input_fd, STDIN_FILENO) == -1) {
-                perror("dup2 input");
-                exit(1);
-            }
-            close(input_fd);
-        }
+```159:171:src/shell.c
+    if (input_fd != -1 && dup2(input_fd, STDIN_FILENO) == -1) {
+      perror("dup2 input");
+      _exit(1);
+    }
+    if (output_fd != -1 && dup2(output_fd, STDOUT_FILENO) == -1) {
+      perror("dup2 output");
+      _exit(1);
+    }
 
-        // Setup pipe output (if not last command)
-        if (!is_last && output_fd != -1) {
-            if (dup2(output_fd, STDOUT_FILENO) == -1) {
-                perror("dup2 output");
-                exit(1);
-            }
-            close(output_fd);
-        }
+    // Close every pipe descriptor, not only our own two. A copy of a pipe's
+    // write end left open in any process means its reader never sees EOF,
+    // and a copy of a read end means its writer never gets SIGPIPE.
+    close_pipes(pipe_fds, num_pipes);
 ```
 
-For the first command in a pipeline, only stdout is redirected (to the first pipe's write end). For the last command, only stdin is redirected (from the last pipe's read end). For intermediate commands, both are redirected.
+For the first command in a pipeline, only stdout is redirected (to the first pipe's write end), because its `input_fd` is -1. For the last command, only stdin is redirected (from the last pipe's read end). For intermediate commands, both are redirected.
 
-After duplicating the file descriptors, the child closes the original pipe descriptors. This is critical. If the child doesn't close them, the pipe will never see EOF when the writer closes, because the file descriptor remains open in the child even though it's not being used.
+After duplicating the file descriptors, the child closes every pipe descriptor of the pipeline, not just the two it used. This is critical. All pipes are created before the first fork, so every child inherits every pipe. If a child keeps a copy of some pipe's write end, that pipe's reader never sees EOF. If it keeps a copy of a read end, the writer never gets SIGPIPE: in `yes | head -n 1`, `yes` would hold the read end of its own output pipe and run forever after `head` exits.
+
+The child calls `_exit()` rather than `exit()` when something fails. `exit()` would flush stdio buffers the child inherited from the shell, printing the shell's pending output twice.
 
 ## Parent Process Cleanup
 
 The parent process also closes pipe file descriptors immediately after forking each child:
 
-```223:225:src/shell.c
-        // Close pipe file descriptors in parent
-        if (input_fd != -1) close(input_fd);
-        if (output_fd != -1) close(output_fd);
+```267:275:src/shell.c
+    // Close pipe file descriptors in parent
+    if (input_fd != -1) {
+      close(input_fd);
+      pipe_fds[i - 1][0] = -1;
+    }
+    if (output_fd != -1) {
+      close(output_fd);
+      pipe_fds[i][1] = -1;
+    }
 ```
 
-This ensures each pipe end is only open in one process. If the parent kept the write end open, the pipe would never signal EOF to the reader, because the kernel only sends EOF when all writers close the pipe.
+Once the last child is forked, no pipe end remains open in the shell. If the parent kept a write end open, the pipe would never signal EOF to the reader, because the kernel only sends EOF when all writers close the pipe. Setting each closed descriptor to -1 lets the error path close whatever is still open, so commands that were already started can finish instead of blocking.
 
 The timing matters. The parent closes the descriptors after forking but before waiting. This allows the pipeline to start executing immediately. If the parent waited before closing, the first command could block waiting for someone to close the write end of its output pipe.
 
@@ -108,22 +113,22 @@ Pipelines provide implicit synchronization between processes. Each process waits
 
 When the shell waits for the pipeline to complete, it waits for all processes:
 
-```240:254:src/shell.c
-        for (size_t i = 0; i < num_cmds; i++) {
-            int status;
-            if (waitpid(pids[i], &status, 0) == -1) {
-                if (errno != ECHILD) {
-                    perror("waitpid");
-                }
-            } else if (i == num_cmds - 1) {
-                // Get exit status from last command
-                if (WIFEXITED(status)) {
-                    exit_status = WEXITSTATUS(status);
-                } else if (WIFSIGNALED(status)) {
-                    exit_status = 128 + WTERMSIG(status);
-                }
-            }
+```283:297:src/shell.c
+    for (size_t i = 0; i < num_cmds; i++) {
+      int status;
+      if (waitpid(pids[i], &status, 0) == -1) {
+        if (errno != ECHILD) {
+          perror("waitpid");
         }
+      } else if (i == num_cmds - 1) {
+        // Get exit status from last command
+        if (WIFEXITED(status)) {
+          exit_status = WEXITSTATUS(status);
+        } else if (WIFSIGNALED(status)) {
+          exit_status = 128 + WTERMSIG(status);
+        }
+      }
+    }
 ```
 
 The shell waits for all processes, not just the last one. This ensures all processes are reaped and prevents zombies. However, only the exit status of the last command is used as the pipeline's exit status, which matches standard shell behavior.
@@ -132,19 +137,24 @@ The shell waits for all processes, not just the last one. This ensures all proce
 
 If any process in the pipeline fails to start, the shell must clean up already created processes. The current implementation waits for processes that were successfully forked:
 
-```211:219:src/shell.c
-        if (pid == -1) {
-            // Cleanup on error
-            for (size_t j = 0; j < i; j++) {
-                waitpid(pids[j], NULL, 0);
-            }
-            free(pids);
-            free(pipe_fds);
-            return 1;
-        }
+```243:256:src/shell.c
+                                pipe_fds, num_pipes, pgid);
+    if (pid == -1) {
+      // Close every pipe first, so that the commands already started see
+      // EOF or SIGPIPE and exit instead of blocking forever.
+      close_pipes(pipe_fds, num_pipes);
+      for (size_t j = 0; j < i; j++) {
+        waitpid(pids[j], NULL, 0);
+      }
+      if (!background)
+        g_foreground_pgid = 0;
+      free(pids);
+      free(pipe_fds);
+      return 1;
+    }
 ```
 
-This prevents zombie processes, but it doesn't kill processes that are already running. In a production shell, you'd want to send SIGTERM to running processes when a later process fails to start, though this adds complexity.
+The error path first closes every pipe that is still open, so the commands already started see EOF or SIGPIPE and can finish; only then does it wait for them. This prevents zombie processes and hangs, but it doesn't kill processes that are already running. In a production shell, you'd want to send SIGTERM to running processes when a later process fails to start, though this adds complexity.
 
 ## Complex Pipelines
 
