@@ -75,27 +75,21 @@ close(pipe1[1]);  // Close write end (no longer needed)
 
 ## Memory Layout During Pipeline Execution
 
+The shell creates both pipes before forking, so every child starts with all four pipe descriptors. Each child then uses `dup2()` to put one pipe end on its standard input or output, and closes the rest.
+
 ```
-Parent Process (Shell)
-+----------------------+
-| pipe1[0], pipe1[1]   |  ← Pipe file descriptors
-| pipe2[0], pipe2[1]   |
-+----------------------+
-         |
-         | fork()
-         |
-    +----+----+
-    |         |
-Child1     Child2     Child3
-+----+     +----+     +----+
-|    |     |    |     |    |
-|    |     |    |     |    |
-+----+     +----+     +----+
-  |          |          |
-  | dup2     | dup2     | dup2
-  |          |          |
-STDOUT → STDIN → STDOUT → STDIN
-(pipe1)  (pipe1)  (pipe2)  (pipe2)
+                    +------------------------+
+                    | parent process (shell) |   <-- calls pipe() twice
+                    | owns pipe1 and pipe2   |
+                    +------------------------+
+                                 |
+                                 |  fork() three times
+                                 v
++-----------------+     +-----------------+     +-----------------+
+| child 1: cmd1   |     | child 2: cmd2   |     | child 3: cmd3   |
+| stdout = pipe1  | --> | stdin  = pipe1  |     | stdin  = pipe2  |
+|                 |     | stdout = pipe2  | --> |                 |
++-----------------+     +-----------------+     +-----------------+
 ```
 
 ## File Descriptor Table State
