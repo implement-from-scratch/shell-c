@@ -63,3 +63,12 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y valgrind
       - name: Run under valgrind
         run: make valgrind CFLAGS="-O0 -g"
+
+  dev-container:
+    name: Dev container (Dockerfile)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image and run check and sanitize inside it
+        run: make docker-check
