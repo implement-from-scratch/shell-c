@@ -94,7 +94,8 @@ fig"
 
 seq 1 1000 > numbers.txt
 run_shell 10 "cat numbers.txt | grep 7 | wc -l"
-expect_out "three-stage pipeline" "$(grep -c 7 numbers.txt)"
+# Expected value from the system's own wc: BSD wc pads its output, GNU wc does not.
+expect_out "three-stage pipeline" "$(grep 7 numbers.txt | wc -l)"
 
 # If any process keeps a copy of a pipe's read end, yes never gets SIGPIPE
 # after head exits, and this never finishes.
